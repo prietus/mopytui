@@ -53,7 +53,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub visualizer_fps: Option<u32>,
     /// Default visualizer style for the spectrum panel: `bars`, `mirror`,
-    /// `dots`, `wave` or `vu`. Cycled at runtime with `v`.
+    /// `dots`, `wave`, `vu` or `needle`. Cycled at runtime with `v`.
     #[serde(default)]
     pub visualizer_style: Option<String>,
     #[serde(default)]
@@ -149,6 +149,7 @@ mpris = false
 # dots   — FFT bars in braille sub-pixels (2× horizontal × 4× vertical)
 # wave   — raw PCM waveform (braille line plot)
 # vu     — stereo VU meter (level bar per channel with peak hold, in dBFS)
+# needle — stereo VU meter as two analog dials (0 VU = -12 dBFS RMS)
 # visualizer_style = "bars"
 
 # Optional API keys for richer metadata.

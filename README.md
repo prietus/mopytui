@@ -60,8 +60,13 @@ halfblocks** — detected at runtime.
   picture is the artist avatar when no fanart.tv key is set) when the server
   has [`mopidy-tidal-goodies`](https://github.com/yaragon/mopidy-tidal-goodies)
   installed.
+- **Tidal feed** under Library › Tidal › Feed (goodies ≥ 0.15): new releases
+  by the artists you follow and Tidal's monthly history mixes, grouped by how
+  long ago (this week, this month, last month, older), opened and queued like
+  any album or mix.
 - **Spectrum visualizer** in the Queue view (`v` cycles bars · mirror · dots ·
-  wave · vu — a stereo VU meter with peak hold). With the visualizer feed of
+  wave · vu · needle — a stereo VU meter with peak hold, as bars or as two
+  analog dials). With the visualizer feed of
   [`mopidy-goodies`](https://github.com/prietus/mopidy-goodies) set up on the
   server it shows the real audio (FFT of the PCM stream, picked up over
   WebSocket with no client configuration); otherwise it is a synthesised

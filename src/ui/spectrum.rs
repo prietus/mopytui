@@ -26,7 +26,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .title(Line::from(vec![
             Span::raw(" "),
             Span::styled(
-                if app.visualizer == VisStyle::Vu { "VU METER" } else { "SPECTRUM" },
+                if matches!(app.visualizer, VisStyle::Vu | VisStyle::Needle) { "VU METER" } else { "SPECTRUM" },
                 Style::default()
                     .fg(app.theme.accent_alt)
                     .add_modifier(Modifier::BOLD),
@@ -60,6 +60,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         VisStyle::Dots => render_dots(f, app, inner),
         VisStyle::Wave => render_wave(f, app, inner),
         VisStyle::Vu => render_vu(f, app, inner),
+        VisStyle::Needle => render_needles(f, app, inner),
     }
 }
 
@@ -437,6 +438,308 @@ fn render_vu(f: &mut Frame, app: &App, inner: Rect) {
     );
 }
 
+// ─── analog vu meter ───────────────────────────────────────────────────────
+
+/// RMS level that reads 0 VU, in dBFS. Studio gear lines 0 VU up around
+/// -18 dBFS; music as it is mastered today would pin the needle there.
+const VU_REF_DBFS: f32 = -12.0;
+/// The dial ends at +3 VU.
+const VU_TOP: f32 = 3.0;
+/// A VU needle takes about 300 ms to get (99% of the way) to a new level.
+const NEEDLE_TAU_S: f32 = 0.065;
+/// The dial's marks, in VU. On a real meter the needle moves with the
+/// voltage, not with the decibels, so they crowd together at the low end.
+const VU_MARKS: [(f32, &str); 7] =
+    [(-20.0, "20"), (-10.0, "10"), (-7.0, "7"), (-5.0, "5"), (-3.0, "3"), (0.0, "0"), (3.0, "3")];
+const VU_MINOR_MARKS: [f32; 4] = [-2.0, -1.0, 1.0, 2.0];
+
+/// Where the needles are (`0.0` at rest on the left, `1.0` at +3 VU), kept
+/// between redraws so they swing instead of jumping.
+#[derive(Default)]
+pub struct Needles {
+    at: [f32; 2],
+    last: Option<std::time::Instant>,
+}
+
+/// Position on the dial of a level in VU: proportional to the voltage.
+fn vu_deflection(vu: f32) -> f32 {
+    10f32.powf((vu - VU_TOP) / 20.0).clamp(0.0, 1.05)
+}
+
+/// Move a needle at `at` towards `target` for `dt` seconds.
+fn needle_step(at: f32, target: f32, dt: f32) -> f32 {
+    at + (target - at) * (1.0 - (-dt / NEEDLE_TAU_S).exp())
+}
+
+/// What a cell of the dial holds, lowest to highest priority.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Ink {
+    None,
+    Scale,
+    Red,
+    Needle,
+}
+
+/// One dial of `w × h` cells drawn in braille dots: for each cell its glyph
+/// and what is in it. The needle pivots below the bottom edge, so only its
+/// upper part shows, as on a real meter's face. Also returns where the
+/// labels of [`VU_MARKS`] go (cell x of their centre, cell y).
+fn dial(w: usize, h: usize, needle: f32) -> (Vec<Vec<(char, Ink)>>, Vec<(usize, usize, &'static str, bool)>) {
+    let (dw, dh) = ((w * 2) as f32, (h * 4) as f32);
+    let cx = (dw - 1.0) / 2.0;
+    // The arc: its top two text rows down (labels, then tick marks), its ends
+    // `sag` dots lower, as wide as fits without getting too flat.
+    let top = 9.0_f32;
+    let sag = (dh * 0.30).max(3.0);
+    let half = (dw / 2.0 - 7.0).min(dh * 2.2).max(8.0);
+    let theta = (2.0 * (sag / half).atan()).clamp(0.30, 0.90);
+    let radius = half / theta.sin();
+    let pivot_y = top + radius;
+    let angle = |frac: f32| -theta + 2.0 * theta * frac;
+    let at = |frac: f32, r: f32| (cx + r * angle(frac).sin(), pivot_y - r * angle(frac).cos());
+
+    let mut dots = vec![Ink::None; (w * 2) * (h * 4)];
+    let mut plot = |x: f32, y: f32, ink: Ink| {
+        let (x, y) = (x.round(), y.round());
+        if x >= 0.0 && y >= 0.0 && x < dw && y < dh {
+            let cell = &mut dots[y as usize * (w * 2) + x as usize];
+            *cell = (*cell).max(ink);
+        }
+    };
+    // Scale: thin up to 0 VU, a thick red band from there to +3.
+    let zero = vu_deflection(0.0);
+    let steps = (radius * 2.0 * theta * 2.0) as usize + 2;
+    for i in 0..=steps {
+        let frac = i as f32 / steps as f32;
+        let (x, y) = at(frac, radius);
+        if frac >= zero {
+            plot(x, y, Ink::Red);
+            let (x, y) = at(frac, radius - 1.0);
+            plot(x, y, Ink::Red);
+        } else {
+            plot(x, y, Ink::Scale);
+        }
+    }
+    let mut tick = |vu: f32, len: f32| {
+        let frac = vu_deflection(vu);
+        let ink = if vu >= 0.0 { Ink::Red } else { Ink::Scale };
+        let mut r = radius;
+        while r <= radius + len {
+            let (x, y) = at(frac, r);
+            plot(x, y, ink);
+            r += 0.5;
+        }
+    };
+    for (vu, _) in VU_MARKS { tick(vu, 3.0); }
+    for vu in VU_MINOR_MARKS { tick(vu, 1.5); }
+    // Needle: from the pivot to a little past the scale, two dots wide so
+    // it reads as a line and not as a row of specks in fonts that draw
+    // braille as separate dots.
+    let frac = needle.clamp(-0.04, 1.04);
+    let (across_x, across_y) = (angle(frac).cos(), angle(frac).sin());
+    let mut r = 0.0;
+    while r <= radius + 2.0 {
+        let (x, y) = at(frac, r);
+        plot(x - across_x * 0.5, y - across_y * 0.5, Ink::Needle);
+        plot(x + across_x * 0.5, y + across_y * 0.5, Ink::Needle);
+        r += 0.5;
+    }
+
+    let cells = (0..h)
+        .map(|cy| {
+            (0..w)
+                .map(|cx| {
+                    let (mut bits, mut ink) = (0u8, Ink::None);
+                    for dy in 0..4 {
+                        for dx in 0..2 {
+                            let dot = dots[(cy * 4 + dy) * (w * 2) + cx * 2 + dx];
+                            if dot != Ink::None {
+                                bits |= dot_bit(dx, dy);
+                                ink = ink.max(dot);
+                            }
+                        }
+                    }
+                    (char::from_u32(0x2800 + bits as u32).unwrap_or(' '), ink)
+                })
+                .collect()
+        })
+        .collect();
+    let labels = VU_MARKS
+        .iter()
+        .map(|&(vu, text)| {
+            let (x, y) = at(vu_deflection(vu), radius + 7.0);
+            let col = ((x / 2.0).round().max(0.0) as usize).min(w.saturating_sub(1));
+            let row = ((y / 4.0).floor().max(0.0) as usize).min(h.saturating_sub(1));
+            (col, row, text, vu >= 0.0)
+        })
+        .collect();
+    (cells, labels)
+}
+
+/// Needle positions for now: each moves towards its channel's level with
+/// the lag of a real VU meter.
+fn needle_positions(app: &App) -> ([f32; 2], Vu) {
+    let vu = vu_reading(app);
+    let mut state = app.vu_needles.lock().unwrap();
+    let now = std::time::Instant::now();
+    let dt = state.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.5);
+    state.last = Some(now);
+    for ch in 0..2 {
+        let target = if vu.level[ch] <= VU_MIN_DB { 0.0 } else { vu_deflection(vu.level[ch] - VU_REF_DBFS) };
+        state.at[ch] = needle_step(state.at[ch], target, dt);
+    }
+    (state.at, vu)
+}
+
+fn render_needles(f: &mut Frame, app: &App, inner: Rect) {
+    const GAP: u16 = 3;
+    // Too small for a dial worth looking at: the bars fit anywhere.
+    if inner.height < 5 || inner.width < 2 * 24 + GAP {
+        return render_vu(f, app, inner);
+    }
+    let (needles, vu) = needle_positions(app);
+    let h = inner.height as usize;
+    // As wide as the arc can use at this height, no wider.
+    let w = (((inner.width - GAP) / 2) as usize).min((h as f32 * 4.0 * 2.2) as usize + 8);
+    let x0 = inner.x + (inner.width - (2 * w as u16 + GAP)) / 2;
+    let muted = Style::default().fg(app.theme.fg_muted);
+    let red = Style::default().fg(app.theme.err).add_modifier(Modifier::BOLD);
+
+    for (ch, name) in ["L", "R"].into_iter().enumerate() {
+        let (cells, labels) = dial(w, h, needles[ch]);
+        let mut rows: Vec<Vec<(String, Style)>> = cells
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&(glyph, ink)| {
+                        let style = match ink {
+                            Ink::Needle => Style::default().fg(app.theme.fg_strong).add_modifier(Modifier::BOLD),
+                            Ink::Red => red,
+                            _ => muted,
+                        };
+                        (if ink == Ink::None { " ".to_string() } else { glyph.to_string() }, style)
+                    })
+                    .collect()
+            })
+            .collect();
+        // Text goes on cells the drawing left empty, so the needle sweeps
+        // over it like over a printed face.
+        let mut write = |col: usize, row: usize, text: &str, style: Style| {
+            for (k, c) in text.chars().enumerate() {
+                if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(col + k))
+                    && cell.0 == " "
+                {
+                    *cell = (c.to_string(), style);
+                }
+            }
+        };
+        for (col, row, text, hot) in labels {
+            let start = col.saturating_sub(text.len() / 2).min(w.saturating_sub(text.len()));
+            write(start, row, text, if hot { red } else { muted });
+        }
+        write(w / 2 - 1, h * 5 / 8, "VU", muted.add_modifier(Modifier::BOLD));
+        write(1, h - 1, name, Style::default().fg(app.theme.fg_strong).add_modifier(Modifier::BOLD));
+        // Peak lamp: lights when a sample peak gets within 1 dB of full scale.
+        let lamp = if vu.peak[ch] >= -1.0 { red } else { Style::default().fg(app.theme.border) };
+        write(w - 2, h - 1, "●", lamp);
+
+        let gx = x0 + ch as u16 * (w as u16 + GAP);
+        for (y, row) in rows.into_iter().enumerate() {
+            let spans: Vec<Span> = row.into_iter().map(|(text, style)| Span::styled(text, style)).collect();
+            let r = Rect { x: gx, y: inner.y + y as u16, width: w as u16, height: 1 };
+            f.render_widget(Paragraph::new(Line::from(spans)), r);
+        }
+    }
+}
+
+#[cfg(test)]
+mod needle_tests {
+    use super::*;
+
+    fn needle_columns(w: usize, h: usize, at: f32) -> Vec<usize> {
+        let (cells, _) = dial(w, h, at);
+        cells.iter().flat_map(|row| row.iter().enumerate().filter(|(_, c)| c.1 == Ink::Needle).map(|(x, _)| x)).collect()
+    }
+
+    #[test]
+    fn deflection_follows_the_voltage_like_a_real_meter() {
+        assert!((vu_deflection(3.0) - 1.0).abs() < 1e-6);
+        assert!((vu_deflection(0.0) - 0.708).abs() < 1e-3);
+        assert!((vu_deflection(-3.0) - 0.501).abs() < 1e-3);
+        assert!(vu_deflection(-20.0) < 0.08);
+        assert!(vu_deflection(20.0) <= 1.05, "pinned just past the end");
+    }
+
+    #[test]
+    fn needle_gets_there_in_about_300_ms() {
+        let mut at = 0.0;
+        for _ in 0..3 { at = needle_step(at, 1.0, 0.1); }
+        assert!(at > 0.98 && at < 1.0, "{at}");
+        assert!(needle_step(0.0, 1.0, 0.03) < 0.5, "not at once");
+        assert!(needle_step(1.0, 0.0, 0.3) < 0.02, "and back");
+    }
+
+    #[test]
+    fn needle_leans_left_at_rest_right_at_full_scale_and_stands_in_between() {
+        let (w, h) = (40, 8);
+        let mean = |at: f32| {
+            let xs = needle_columns(w, h, at);
+            assert!(xs.len() >= h - 1, "the needle crosses the dial: {xs:?}");
+            xs.iter().sum::<usize>() as f32 / xs.len() as f32
+        };
+        let (rest, mid, full) = (mean(0.0), mean(0.5), mean(1.0));
+        assert!(rest < mid - 3.0 && mid < full - 3.0, "{rest} {mid} {full}");
+        assert!((mid - 19.5).abs() <= 1.0, "{mid}");
+    }
+
+    #[test]
+    fn dial_has_a_scale_with_a_red_end_and_labels_in_order() {
+        let (cells, labels) = dial(40, 8, 0.0);
+        assert_eq!((cells.len(), cells[0].len()), (8, 40));
+        let count = |ink| cells.iter().flatten().filter(|c| c.1 == ink).count();
+        assert!(count(Ink::Scale) > 10 && count(Ink::Red) > 4);
+        // Red only on the right of the dial.
+        assert!(cells.iter().all(|row| row.iter().take(20).all(|c| c.1 != Ink::Red)));
+        let cols: Vec<usize> = labels.iter().map(|l| l.0).collect();
+        assert!(cols.windows(2).all(|p| p[0] < p[1]), "{cols:?}");
+        assert!(labels.iter().all(|l| l.0 < 40 && l.1 < 8));
+        assert_eq!(labels.iter().filter(|l| l.3).count(), 2, "0 and +3 are red");
+    }
+
+    #[test]
+    fn panel_shows_two_dials_and_falls_back_to_bars_when_small() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut app = crate::app::App::new(
+            crate::config::AppConfig::default(),
+            crate::mopidy::Client::new("127.0.0.1", 6680),
+            std::sync::Arc::new(crate::images::ImageCache::new()),
+            ratatui_image::picker::Picker::halfblocks(),
+            None,
+        );
+        app.visualizer = VisStyle::Needle;
+        app.playback.state = PlayState::Playing;
+        app.playback.elapsed_ms = 12_345;
+        let screen = |app: &App, w: u16, h: u16| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            // Twice, a moment apart, so the needles have left their rest.
+            term.draw(|f| render(f, app, f.area())).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            term.draw(|f| render(f, app, f.area())).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
+        };
+        let all = screen(&app, 110, 10);
+        println!("{all}");
+        assert!(all.contains("VU METER") && all.contains("needle"));
+        assert_eq!(all.matches("20").count(), 2, "one scale per channel");
+        assert_eq!(all.matches('●').count(), 2);
+        assert!(all.contains(" L") && all.contains(" R"));
+        let small = screen(&app, 44, 7);
+        assert!(small.contains("L █") && !small.contains('●'), "{small}");
+    }
+}
+
 #[cfg(test)]
 mod vu_tests {
     use super::*;
@@ -507,7 +810,7 @@ mod vu_tests {
 
 fn spectrum_source_label(app: &App) -> &'static str {
     // The VU meter reads levels, not an FFT.
-    let vu = app.visualizer == VisStyle::Vu;
+    let vu = matches!(app.visualizer, VisStyle::Vu | VisStyle::Needle);
     match app.vis_reader() {
         // mopivu sends levels, not audio: the waveform is still made up.
         Some(r) if r.is_levels_only() => match (r.is_live(), app.visualizer) {

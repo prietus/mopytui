@@ -37,6 +37,8 @@ pub enum VisStyle {
     Wave,
     /// Stereo VU meter: one horizontal level bar per channel with peak hold.
     Vu,
+    /// Stereo VU meter as two analog dials with a needle each.
+    Needle,
 }
 
 /// Where the visualizer gets its picture from. Switched with `V`.
@@ -65,6 +67,7 @@ impl VisStyle {
             Some("dots") | Some("braille") => Self::Dots,
             Some("wave") | Some("waveform") | Some("scope") => Self::Wave,
             Some("vu") | Some("vumeter") | Some("meter") => Self::Vu,
+            Some("needle") | Some("analog") | Some("dial") => Self::Needle,
             _ => Self::Bars,
         }
     }
@@ -75,7 +78,8 @@ impl VisStyle {
             Self::Mirror => Self::Dots,
             Self::Dots => Self::Wave,
             Self::Wave => Self::Vu,
-            Self::Vu => Self::Bars,
+            Self::Vu => Self::Needle,
+            Self::Needle => Self::Bars,
         }
     }
 
@@ -86,6 +90,7 @@ impl VisStyle {
             Self::Dots => "dots",
             Self::Wave => "wave",
             Self::Vu => "vu",
+            Self::Needle => "needle",
         }
     }
 }
@@ -407,6 +412,8 @@ impl Default for AlbumsState {
 #[derive(Default)]
 pub struct GoodiesState {
     pub available: bool,
+    /// The server's goodies has Tidal's activity feed (`/tidal/feed`).
+    pub feed: bool,
     pub recent: Vec<GoodiesItem>,
     pub most: Vec<GoodiesItem>,
     pub state: ListState,
@@ -634,6 +641,8 @@ pub struct App {
     pub mopivu_reader: Option<Arc<AudioReader>>,
     pub vis_source: VisSource,
     pub visualizer: VisStyle,
+    /// Where the needles of the analog VU meter are, between redraws.
+    pub vu_needles: std::sync::Mutex<crate::ui::spectrum::Needles>,
 
     /// Cached cover URIs (raw image URI as returned by core.library.get_images)
     /// keyed by track or album URI.
@@ -742,6 +751,7 @@ impl App {
             mopivu_reader: None,
             vis_source: VisSource::Builtin,
             visualizer,
+            vu_needles: Default::default(),
             cover_url_by_uri: HashMap::new(),
             lyrics_cache: LyricsCache::new(),
             lyrics: None,

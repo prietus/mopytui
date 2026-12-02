@@ -6,7 +6,7 @@ use ratatui::widgets::ListState;
 
 use crate::app::{App, Cmd, SearchHit};
 use crate::images::fetch_and_decode;
-use crate::mopidy::models::{PlayState, Track};
+use crate::mopidy::models::{LibRef, PlayState, Track};
 
 pub async fn apply(app: &mut App, cmd: Cmd) -> Result<()> {
     match cmd {
@@ -307,9 +307,72 @@ pub async fn refresh_modes(app: &mut App) {
 
 // ─── library ────────────────────────────────────────────────────────────────
 
+/// Not a Mopidy URI: the entry mopytui adds to Tidal's directory for the
+/// activity feed that goodies serves.
+const FEED_URI: &str = "tidal:feed";
+const TIDAL_ROOT_URI: &str = "tidal:directory";
+
+/// The rows of the Feed directory from goodies' `/tidal/feed` answer: history
+/// mixes and album releases, opened like any other mix or album. They come
+/// newest first; the period ("This week", "Last month"…) heads each group.
+fn feed_entries(feed: &serde_json::Value) -> Vec<LibRef> {
+    const LABEL_W: usize = 12;
+    let mut last_period = None;
+    let mut out = Vec::new();
+    for item in feed.get("activities").and_then(|a| a.as_array()).into_iter().flatten() {
+        let text = |v: &serde_json::Value, key: &str| {
+            v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        let (kind, uri, what) = if let Some(mix) = item.get("mix") {
+            let title = text(mix, "title").unwrap_or_else(|| "History mix".into());
+            let what = match text(mix, "subtitle") {
+                Some(sub) => format!("{title} · {sub}"),
+                None => title,
+            };
+            ("playlist", text(mix, "uri"), what)
+        } else if let Some(album) = item.get("album") {
+            let artists: Vec<String> = album
+                .get("artists")
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|a| text(a, "name"))
+                .collect();
+            let title = text(album, "title").unwrap_or_else(|| "New release".into());
+            let what = if artists.is_empty() { title } else { format!("{} — {title}", artists.join(", ")) };
+            ("album", text(album, "uri"), what)
+        } else {
+            continue;
+        };
+        let Some(uri) = uri else { continue };
+        let period = match item.get("period").and_then(|p| p.as_str()) {
+            Some("this_week") => "This week",
+            Some("this_month") => "This month",
+            Some("last_month") => "Last month",
+            _ => "Older",
+        };
+        let label = if last_period.replace(period) == Some(period) { "" } else { period };
+        out.push(LibRef { kind: kind.into(), uri, name: format!("{label:<LABEL_W$}{what}") });
+    }
+    out
+}
+
+/// What a library directory holds: Mopidy's own listing, plus the Feed entry
+/// under Tidal when the server's goodies serves it, and the feed itself.
+async fn library_entries(app: &App, uri: &Option<String>) -> crate::mopidy::client::Result<Vec<LibRef>> {
+    if uri.as_deref() == Some(FEED_URI) {
+        return Ok(feed_entries(&app.client.goodies_feed(50).await?));
+    }
+    let mut entries = app.client.browse(uri.clone()).await?;
+    if uri.as_deref() == Some(TIDAL_ROOT_URI) && app.goodies.feed {
+        entries.insert(0, LibRef { kind: "directory".into(), uri: FEED_URI.into(), name: "Feed".into() });
+    }
+    Ok(entries)
+}
+
 pub async fn browse_into(app: &mut App, uri: Option<String>, name: String) {
     app.library.loading = true;
-    match app.client.browse(uri.clone()).await {
+    match library_entries(app, &uri).await {
         Ok(entries) => {
             app.library.crumbs.push((uri, name));
             app.library.entries = entries;
@@ -1182,6 +1245,8 @@ pub async fn check_goodies(app: &mut App) {
     match app.client.goodies_health().await {
         Ok(Some(health)) => {
             app.goodies.available = true;
+            app.goodies.feed =
+                health.pointer("/features/feed").and_then(|v| v.as_bool()) == Some(true);
             start_visualizer_feed(app, &health);
             // Pull favorites once so the ★ markers light up in library views.
             // Skipped while Tidal needs a login: goodies has no session to use.
@@ -1192,7 +1257,10 @@ pub async fn check_goodies(app: &mut App) {
             // Requires tidal_goodies >= 0.4.0; older plugins return 404 → no-op.
             refresh_audio_active(app).await;
         }
-        _ => app.goodies.available = false,
+        _ => {
+            app.goodies.available = false;
+            app.goodies.feed = false;
+        }
     }
 }
 
@@ -1596,6 +1664,57 @@ fn parse_goodies(v: &serde_json::Value) -> Vec<crate::app::GoodiesItem> {
 #[cfg(test)]
 mod tidal_tracklist_tests {
     use super::*;
+
+    #[test]
+    fn feed_rows_open_like_mixes_and_albums_and_are_grouped_by_period() {
+        let feed = serde_json::json!({"unseen": 1, "activities": [
+            {"type": "album_release", "period": "this_week",
+             "album": {"uri": "tidal:album:77", "title": "Luck and Strange", "artists": [{"name": "David Gilmour"}]}},
+            {"type": "history_mix", "period": "this_week",
+             "mix": {"uri": "tidal:mix:008a", "title": "November 2026", "subtitle": "Led Zeppelin and more"}},
+            {"type": "history_mix", "period": "last_month",
+             "mix": {"uri": "tidal:mix:0083", "title": "October 2026", "subtitle": ""}},
+            {"type": "history_mix", "period": "whenever", "mix": {"uri": "tidal:mix:0001", "title": "Old"}},
+            {"type": "something_else", "period": "older"},
+            {"type": "history_mix", "period": "older", "mix": {"title": "no uri"}},
+        ]});
+        let rows = feed_entries(&feed);
+        let got: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.kind.as_str(), r.uri.as_str(), r.name.as_str())).collect();
+        assert_eq!(got, vec![
+            ("album", "tidal:album:77", "This week   David Gilmour — Luck and Strange"),
+            ("playlist", "tidal:mix:008a", "            November 2026 · Led Zeppelin and more"),
+            ("playlist", "tidal:mix:0083", "Last month  October 2026"),
+            ("playlist", "tidal:mix:0001", "Older       Old"),
+        ]);
+        assert!(rows.iter().all(|r| r.kind == "album" || is_tidal_tracklist(&r.uri)));
+        assert!(feed_entries(&serde_json::json!({})).is_empty());
+    }
+
+    /// Manual check against a server whose goodies has the feed (≥ 0.15):
+    /// `MOPYTUI_HOST=192.168.1.10 cargo test live_feed -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_feed_shows_up_under_tidal_and_its_rows_open() {
+        let host = std::env::var("MOPYTUI_HOST").expect("set MOPYTUI_HOST");
+        let mut app = App::new(
+            crate::config::AppConfig::default(),
+            crate::mopidy::Client::new(&host, 6680),
+            std::sync::Arc::new(crate::images::ImageCache::new()),
+            ratatui_image::picker::Picker::halfblocks(),
+            None,
+        );
+        check_goodies(&mut app).await;
+        assert!(app.goodies.feed, "goodies on {host} has no feed");
+        browse_into(&mut app, Some(TIDAL_ROOT_URI.into()), "Tidal".into()).await;
+        assert_eq!(app.library.entries[0].uri, FEED_URI);
+        browse_into(&mut app, Some(FEED_URI.into()), "Feed".into()).await;
+        for e in &app.library.entries { println!("{:8} {} {}", e.kind, e.uri, e.name); }
+        let first = app.library.entries.first().expect("an empty feed").clone();
+        open_album(&mut app, first.uri.clone()).await;
+        let tracks = app.library.album_tracks.as_ref().expect("tracks");
+        println!("{} tracks, first: {}", tracks.len(), tracks[0].name);
+        assert!(!tracks.is_empty());
+    }
 
     #[test]
     fn playlists_and_mixes_are_tracklists_albums_are_not() {

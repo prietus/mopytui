@@ -560,6 +560,13 @@ impl Client {
         Ok(true)
     }
 
+    /// Tidal's activity feed (goodies ≥ 0.15): releases by followed artists
+    /// and the monthly history mixes, newest first.
+    pub async fn goodies_feed(&self, limit: u32) -> Result<Value> {
+        let url = format!("{}?limit={limit}", self.goodies_url("/tidal/feed"));
+        Ok(self.inner.get(url).send().await?.error_for_status()?.json().await?)
+    }
+
     pub async fn goodies_stats_recent(&self, limit: u32) -> Result<Value> {
         let url = format!("{}?limit={limit}", self.goodies_url("/stats/recent"));
         Ok(self.inner.get(url).send().await?.error_for_status()?.json().await?)
