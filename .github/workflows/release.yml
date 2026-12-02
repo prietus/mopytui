@@ -8,8 +8,6 @@ on:
 
 jobs:
   build:
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -157,36 +155,22 @@ jobs:
           Compress-Archive -Path $dist -DestinationPath "$dist.zip"
           (Get-FileHash "$dist.zip" -Algorithm SHA256).Hash | Out-File -Encoding ascii "$dist.zip.sha256"
 
-      - name: upload to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      # Handed to the `publish` job, which makes the release in one go.
+      - name: upload the packaged asset
+        uses: actions/upload-artifact@v4
         with:
-          draft: true
-          prerelease: false
-          name: 'mopytui ${{ github.ref_name }}'
-          body: |
-            A feature-rich TUI client for Mopidy with cover art rendering,
-            Tidal browsing/search, synced lyrics, and listening stats.
-
-            **Linux (x86_64):** `mopytui-linux-x86_64.tar.gz`
-            **macOS (Apple Silicon):** `mopytui-macos-arm64.tar.gz` — signed
-            with Developer ID and notarized by Apple. Gatekeeper resolves
-            the ticket online on first run.
-            **Windows (x86_64):** `mopytui-windows-x86_64.zip`
-
-            For best visuals use a terminal with Kitty graphics
-            (Kitty, WezTerm, Ghostty) or iTerm2 inline images. See the
-            README for build/usage details.
-          files: |
+          name: ${{ matrix.asset_name }}
+          if-no-files-found: error
+          path: |
             ${{ matrix.asset_name }}.tar.gz
             ${{ matrix.asset_name }}.tar.gz.sha256
             ${{ matrix.asset_name }}.zip
             ${{ matrix.asset_name }}.zip.sha256
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # The build matrix uploads every platform's asset to a draft release; publish
-  # it only once all of them are attached, so it never goes out half-filled.
+  # One job makes the release with every platform's asset. The build jobs
+  # used to attach theirs to a shared draft, each creating it if it found
+  # none: when GitHub's release list lagged, each made its own draft and only
+  # one platform got published (v0.2.8).
   publish:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
@@ -194,8 +178,35 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: publish the draft release
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: publish the release
+        run: |
+          set -euo pipefail
+          ls -l dist
+          files=()
+          for asset in mopytui-linux-x86_64.tar.gz mopytui-macos-arm64.tar.gz mopytui-windows-x86_64.zip; do
+            [ -s "dist/$asset" ] && [ -s "dist/$asset.sha256" ] || { echo "missing $asset"; exit 1; }
+            files+=("dist/$asset" "dist/$asset.sha256")
+          done
+          cat > notes.md <<'NOTES'
+          A feature-rich TUI client for Mopidy with cover art rendering,
+          Tidal browsing/search, synced lyrics, and listening stats.
+
+          **Linux (x86_64):** `mopytui-linux-x86_64.tar.gz`
+          **macOS (Apple Silicon):** `mopytui-macos-arm64.tar.gz` — signed
+          with Developer ID and notarized by Apple. Gatekeeper resolves
+          the ticket online on first run.
+          **Windows (x86_64):** `mopytui-windows-x86_64.zip`
+
+          For best visuals use a terminal with Kitty graphics
+          (Kitty, WezTerm, Ghostty) or iTerm2 inline images. See the
+          README for build/usage details.
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "mopytui $TAG" --notes-file notes.md --latest "${files[@]}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
