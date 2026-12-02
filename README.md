@@ -1,7 +1,7 @@
 <h1 align="center">mopytui</h1>
 
 <p align="center">
-  <img src="assets/mopytui.gif" width="100%" alt="mopytui demo: queue with cover and spectrum, albums grid, search with detail panel and now playing" />
+  <img src="assets/mopytui-demo.gif" width="100%" alt="mopytui demo: queue with cover and analog VU meter, albums grid, now playing with synced lyrics, and album and artist info" />
 </p>
 
 A full-featured terminal client for [Mopidy](https://mopidy.com/) — built
