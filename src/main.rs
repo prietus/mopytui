@@ -89,6 +89,7 @@ async fn main() -> Result<()> {
     }
 
     let mut app = App::new(cfg, client, images, picker, audio_reader);
+    app.set_vis_source(app::VisSource::from_config(app.cfg.visualizer_source.as_deref()));
 
     // Initial fetches before the first frame so we don't render a blank UI.
     cmd::refresh_all(&mut app).await;
@@ -168,9 +169,16 @@ fn install_panic_hook() {
     }));
 }
 
-/// Idle redraw period, and the one used while a live spectrum is on screen.
+/// Idle redraw period. A live spectrum on screen redraws faster, see
+/// [`spectrum_tick_ms`].
 const TICK_MS: u64 = 250;
-const FAST_TICK_MS: u64 = 40;
+
+/// Redraw period while a live spectrum is on screen, from `visualizer_fps`
+/// (4–30 fps, default 15). The terminal's cost is proportional to this rate —
+/// iTerm2 used half a core repainting the panel at 25 fps.
+fn spectrum_tick_ms(fps: Option<u32>) -> u64 {
+    1000 / fps.unwrap_or(15).clamp(4, 30) as u64
+}
 
 async fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -178,16 +186,16 @@ async fn run(
     events: &mut Events,
     mpris: &mpris::MprisHandle,
 ) -> Result<()> {
-    let mut drawer = draw::Drawer::default();
+    let mut drawer = draw::Drawer::for_terminal();
+    let fast_tick_ms = spectrum_tick_ms(app.cfg.visualizer_fps);
     loop {
         drawer.draw(terminal, |f| ui::render(f, app))?;
-        // Redraw at 25 fps while a live spectrum is on screen so it follows
-        // the music; 4 fps is plenty for everything else.
+        // Redraw faster while a live spectrum is on screen so it follows the
+        // music; 4 fps is plenty for everything else.
         let live_spectrum = app
-            .audio_reader
-            .as_ref()
+            .vis_reader()
             .is_some_and(|r| r.is_wanted() && r.is_fresh());
-        events.set_tick_ms(if live_spectrum { FAST_TICK_MS } else { TICK_MS });
+        events.set_tick_ms(if live_spectrum { fast_tick_ms } else { TICK_MS });
         let ev = events.next().await;
         handle(app, ev, mpris).await?;
         if app.quit { break; }
@@ -419,4 +427,18 @@ CONFIG FILE (TOML):
 CLI flags override config values for this run.",
         env!("CARGO_PKG_VERSION"),
     );
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::spectrum_tick_ms;
+
+    #[test]
+    fn visualizer_fps_maps_to_a_tick_period_within_bounds() {
+        assert_eq!(spectrum_tick_ms(None), 66); // 15 fps by default
+        assert_eq!(spectrum_tick_ms(Some(25)), 40);
+        assert_eq!(spectrum_tick_ms(Some(10)), 100);
+        assert_eq!(spectrum_tick_ms(Some(0)), 250); // clamped to 4 fps
+        assert_eq!(spectrum_tick_ms(Some(500)), 33); // clamped to 30 fps
+    }
 }

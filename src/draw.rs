@@ -72,9 +72,31 @@ pub fn diff<'a>(previous: &Buffer, next: &'a Buffer) -> Vec<(u16, u16, &'a Cell)
 pub struct Drawer {
     /// The buffer as last sent to the terminal (what the screen shows).
     prev: Option<Buffer>,
+    perf: Option<Perf>,
+    /// Wrap each frame in the terminal's synchronized-update mode (real
+    /// terminals only; off for test backends).
+    sync_output: bool,
+}
+
+/// Redraw statistics, logged every few seconds when `MOPYTUI_PERF` is set:
+/// how many frames were drawn, how many cells changed and how many bytes of
+/// cell content went to the terminal. For chasing terminal CPU load.
+struct Perf {
+    since: std::time::Instant,
+    frames: u32,
+    cells: usize,
+    bytes: usize,
 }
 
 impl Drawer {
+    /// A drawer for the real terminal on stdout. Each frame is sent as one
+    /// synchronized update (`CSI ? 2026 h … l`), so terminals that support it
+    /// (iTerm2, kitty, WezTerm, Ghostty, foot…) repaint once per frame instead
+    /// of while the cells trickle in; others ignore the escapes.
+    pub fn for_terminal() -> Self {
+        Self { sync_output: true, ..Self::default() }
+    }
+
     pub fn draw<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -96,8 +118,41 @@ impl Drawer {
             }
         };
         let updates = diff(prev, &cur);
+        if self.perf.is_none() && std::env::var_os("MOPYTUI_PERF").is_some() {
+            self.perf = Some(Perf { since: std::time::Instant::now(), frames: 0, cells: 0, bytes: 0 });
+        }
+        if let Some(p) = self.perf.as_mut() {
+            p.frames += 1;
+            p.cells += updates.len();
+            p.bytes += updates.iter().map(|(_, _, c)| c.symbol().len()).sum::<usize>();
+            let dt = p.since.elapsed().as_secs_f32();
+            if dt >= 3.0 {
+                tracing::info!(
+                    target: "mopytui::perf",
+                    "{:.1} frames/s, {:.0} cells/s, {:.1} KiB/s of cell text",
+                    p.frames as f32 / dt,
+                    p.cells as f32 / dt,
+                    p.bytes as f32 / dt / 1024.0,
+                );
+                *p = Perf { since: std::time::Instant::now(), frames: 0, cells: 0, bytes: 0 };
+            }
+        }
+        // Nothing changed: don't wake the terminal up at all.
+        if updates.is_empty() && self.prev.is_some() {
+            terminal.swap_buffers();
+            self.prev = Some(cur);
+            return Ok(());
+        }
+        // The backend writes to the same stdout handle, so these land around
+        // the frame's cells in order.
+        if self.sync_output {
+            let _ = crossterm::queue!(std::io::stdout(), crossterm::terminal::BeginSynchronizedUpdate);
+        }
         terminal.backend_mut().draw(updates.into_iter())?;
         terminal.hide_cursor()?;
+        if self.sync_output {
+            let _ = crossterm::queue!(std::io::stdout(), crossterm::terminal::EndSynchronizedUpdate);
+        }
         terminal.swap_buffers();
         terminal.backend_mut().flush()?;
         self.prev = Some(cur);

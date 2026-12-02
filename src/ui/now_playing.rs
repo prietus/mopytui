@@ -32,8 +32,7 @@ pub fn render(f: &mut Frame, app: &mut App, area: Rect) {
 /// strictly opt-in via the `audio_pipe` config option.
 fn spectrum_rows(app: &App, inner: Rect) -> u16 {
     let has_live_audio = app
-        .audio_reader
-        .as_ref()
+        .vis_reader()
         .map(|r| r.is_live())
         .unwrap_or(false);
     if !has_live_audio {

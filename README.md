@@ -66,7 +66,12 @@ halfblocks** — detected at runtime.
   server it shows the real audio (FFT of the PCM stream, picked up over
   WebSocket with no client configuration); otherwise it is a synthesised
   animation, labelled `pseudo`. `visualizer_delay_ms` in the config lines it up
-  with the speakers if the picture runs ahead.
+  with the speakers if the picture runs ahead. `V` switches the source to
+  [`mopivu`](https://github.com/prietus/mopivu) and back: it sends the levels
+  and the spectrum already worked out on the server (a few hundred bytes a
+  second over UDP instead of the audio), timed with the sound. Set
+  `visualizer_source = "mopivu"` to start with it, and `mopivu = "host:port"`
+  if it is not on the Mopidy host at port 6601.
 - Live updates via `mpd` `idle` subscription (player/mixer/options/playlist).
 
 ## Install

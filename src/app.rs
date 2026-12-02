@@ -39,6 +39,25 @@ pub enum VisStyle {
     Vu,
 }
 
+/// Where the visualizer gets its picture from. Switched with `V`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisSource {
+    /// Audio analysed here: goodies' WebSocket feed or an `audio_*` source
+    /// (synthesised when there is none).
+    Builtin,
+    /// Levels and bands worked out on the server by mopivu.
+    Mopivu,
+}
+
+impl VisSource {
+    pub fn from_config(s: Option<&str>) -> Self {
+        match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+            Some("mopivu") | Some("mpdvu") => Self::Mopivu,
+            _ => Self::Builtin,
+        }
+    }
+}
+
 impl VisStyle {
     pub fn from_config(s: Option<&str>) -> Self {
         match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
@@ -609,7 +628,11 @@ pub struct App {
     pub cover_protocol_size: Option<(u16, u16)>,
     pub cover_uri_for_current: Option<String>,
     pub cover_fit_mode: CoverFitMode,
+    /// The built-in visualizer source (see [`VisSource::Builtin`]).
     pub audio_reader: Option<Arc<AudioReader>>,
+    /// mopivu's levels, once that source has been chosen.
+    pub mopivu_reader: Option<Arc<AudioReader>>,
+    pub vis_source: VisSource,
     pub visualizer: VisStyle,
 
     /// Cached cover URIs (raw image URI as returned by core.library.get_images)
@@ -655,6 +678,29 @@ pub struct App {
 }
 
 impl App {
+    /// The reader of the visualizer source in use, if it has one.
+    pub fn vis_reader(&self) -> Option<&Arc<AudioReader>> {
+        match self.vis_source {
+            VisSource::Builtin => self.audio_reader.as_ref(),
+            VisSource::Mopivu => self.mopivu_reader.as_ref(),
+        }
+    }
+
+    /// Where mopivu is: `mopivu` in the config, or the Mopidy host.
+    pub fn mopivu_addr(&self) -> String {
+        crate::audio::mopivu_addr(self.cfg.mopivu.as_deref().unwrap_or(&self.cfg.host))
+    }
+
+    /// Use `source` for the visualizer. mopivu's reader starts the first time
+    /// it is chosen (needs the tokio runtime); a source that is not on screen
+    /// stops listening by itself.
+    pub fn set_vis_source(&mut self, source: VisSource) {
+        if source == VisSource::Mopivu && self.mopivu_reader.is_none() {
+            self.mopivu_reader = Some(crate::audio::spawn_mopivu_reader(self.mopivu_addr()));
+        }
+        self.vis_source = source;
+    }
+
     pub fn new(
         cfg: AppConfig,
         client: Client,
@@ -693,6 +739,8 @@ impl App {
             cover_uri_for_current: None,
             cover_fit_mode: CoverFitMode::Crop,
             audio_reader,
+            mopivu_reader: None,
+            vis_source: VisSource::Builtin,
             visualizer,
             cover_url_by_uri: HashMap::new(),
             lyrics_cache: LyricsCache::new(),

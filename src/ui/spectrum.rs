@@ -69,7 +69,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
 /// audio reader is live; falls back to a synthesised "music-shaped" curve
 /// driven by `elapsed_ms` otherwise.
 fn band_heights(app: &App) -> [f64; BANDS] {
-    if let Some(reader) = app.audio_reader.as_ref()
+    if let Some(reader) = app.vis_reader()
         && let Some(real) = crate::audio::compute_fft_bands(reader, BANDS)
     {
         let mut out = [0.0_f64; BANDS];
@@ -222,7 +222,7 @@ fn render_wave(f: &mut Frame, app: &App, inner: Rect) {
     let dot_h = inner.height as usize * 4;
 
     let mut samples = vec![0.0_f32; dot_w];
-    let live = match app.audio_reader.as_ref() {
+    let live = match app.vis_reader() {
         Some(reader) => reader.copy_recent(&mut samples, dot_w),
         None => false,
     };
@@ -372,7 +372,7 @@ fn vu_scale(w: usize) -> String {
 /// Levels to show: the real meter when audio is live, otherwise a gentle
 /// synthesised swing while playing (like the pseudo spectrum) or silence.
 fn vu_reading(app: &App) -> Vu {
-    if let Some(vu) = app.audio_reader.as_ref().and_then(|r| r.vu()) {
+    if let Some(vu) = app.vis_reader().and_then(|r| r.vu()) {
         return vu;
     }
     if app.playback.state != PlayState::Playing {
@@ -508,7 +508,13 @@ mod vu_tests {
 fn spectrum_source_label(app: &App) -> &'static str {
     // The VU meter reads levels, not an FFT.
     let vu = app.visualizer == VisStyle::Vu;
-    match app.audio_reader.as_ref() {
+    match app.vis_reader() {
+        // mopivu sends levels, not audio: the waveform is still made up.
+        Some(r) if r.is_levels_only() => match (r.is_live(), app.visualizer) {
+            (true, VisStyle::Wave) => "mopivu (no waveform)",
+            (true, _) => "mopivu (live)",
+            (false, _) => "mopivu (no signal)",
+        },
         Some(r) if r.is_live() => if vu { "live" } else { "FFT (live)" },
         Some(_) => if vu { "no signal" } else { "FFT (no signal)" },
         None => "pseudo",
@@ -516,7 +522,8 @@ fn spectrum_source_label(app: &App) -> &'static str {
 }
 
 fn spectrum_source_color(app: &App) -> ratatui::style::Color {
-    match app.audio_reader.as_ref() {
+    match app.vis_reader() {
+        Some(r) if r.is_levels_only() && r.is_live() && app.visualizer == VisStyle::Wave => app.theme.fg_muted,
         Some(r) if r.is_live() => app.theme.ok,
         Some(_) => app.theme.warn,
         None => app.theme.fg_muted,

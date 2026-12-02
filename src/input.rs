@@ -274,6 +274,16 @@ fn global_key(app: &mut App, key: KeyEvent) -> Option<Cmd> {
             app.visualizer = app.visualizer.cycle();
             Some(Cmd::None)
         }
+        KeyCode::Char('V') if app.view != View::Search => {
+            use crate::app::{StatusKind, VisSource};
+            let (next, msg) = match app.vis_source {
+                VisSource::Builtin => (VisSource::Mopivu, format!("visualizer: mopivu ({})", app.mopivu_addr())),
+                VisSource::Mopivu => (VisSource::Builtin, "visualizer: built-in".to_string()),
+            };
+            app.set_vis_source(next);
+            app.status.flash(msg, StatusKind::Info);
+            Some(Cmd::None)
+        }
         _ => None,
     }
 }
